@@ -46,16 +46,19 @@ function Shot($file) {
   try {
     $b = [Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-    $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size); $bmp.Save((Join-Path $Out $file)); $g.Dispose(); $bmp.Dispose()
+    $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size); $bmp.Save((Join-Path $Out $file)); $g.Dispose()
+    $small = New-Object Drawing.Bitmap $bmp, 800, ([int](800 * $b.Height / $b.Width)); $ms = New-Object IO.MemoryStream; $small.Save($ms, [Drawing.Imaging.ImageFormat]::Jpeg)
+    Write-Host "SHOT $file $([Convert]::ToBase64String($ms.ToArray()))"; $small.Dispose(); $bmp.Dispose()
   } catch { Write-Host "no screenshot: $_" }
 }
 $script:seq = 0
 function WaitAck($n, $sec) {
   $end = (Get-Date).AddSeconds($sec)
   while ((Get-Date) -lt $end) {
-    if ($proc.HasExited) { throw "app exited early with code $($proc.ExitCode)" }
+    $gone = $proc.HasExited
     try { $a = [IO.File]::ReadAllText("$work\ack.txt") } catch { $a = '' }
     if ($a.StartsWith("$n ")) { if ($a -match 'ERROR') { throw $a }; return $a }
+    if ($gone) { throw "app exited early with code $($proc.ExitCode)" }
     Start-Sleep -Milliseconds 20
   }
   throw "no answer to step $n"
@@ -91,7 +94,7 @@ try {
   $strays = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object { $ours -notmatch ":$($_.Id)=" })
   Write-Host "webview processes not counted: $($strays.Count)"
   Send 'burst 0 100';   Record 'after 100 emails' 15
-  Send 'burst 0 400';   Record 'after 500 emails' 15
+  Send 'paced 0 400';   Record 'after 400 more, paced' 15
   Send 'min';           Record 'minimized' 15
   Send 'show';          Send 'hidekeep';  Record 'hidden, view kept' 15
   Send 'show';          Send 'tray';      Record 'tray, view shut down' 15

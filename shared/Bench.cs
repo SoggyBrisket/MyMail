@@ -16,7 +16,7 @@ public static class Bench
     public static void Init(string[] args) => Dir = args.Length > 0 ? args[0] : AppContext.BaseDirectory;
     public static List<Row> LoadList() =>
         File.ReadLines(Path.Combine(Dir, "list.tsv")).Select(l => l.Split('\t')).Select(p => new Row(p[0], p[1], p[2])).ToList();
-    public static string Mail(int n) => File.ReadAllText(Path.Combine(Dir, "mail", $"{n:000}.html"));
+    public static byte[] Mail(int n) => File.ReadAllBytes(Path.Combine(Dir, "mail", $"{n:000}.html"));
 
     /// Runs forever on the UI thread.
     public static async Task Loop(Func<string, int, int, Task<string>> run, Action quit)
@@ -43,6 +43,12 @@ public static class Bench
         }
     }
 
+    /// At most five emails a second, like someone clicking down a list.
+    public static async Task Paced(Func<int, Task> open, int a, int b)
+    {
+        for (int i = a; i < a + b; i++) await Task.WhenAll(open(i % 100), Task.Delay(200));
+    }
+
     public static void Collect()
     {
         System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
@@ -57,6 +63,10 @@ public sealed class SafeView
 {
     readonly CoreWebView2 core;
     TaskCompletionSource<bool>? pending;
+    byte[] body = [];
+    // One fixed address, answered from memory: pages do not pile up in the history the way NavigateToString pages do.
+    const string Page = "https://mail.invalid/";
+    const string Policy = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
     bool ours;
     public static int Blocked;
 
@@ -85,6 +95,11 @@ public sealed class SafeView
     void OnRequest(object? o, CoreWebView2WebResourceRequestedEventArgs e)
     {
         if (e.Request.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
+        if (e.Request.Uri == Page && e.ResourceContext == CoreWebView2WebResourceContext.Document)
+        {
+            e.Response = core.Environment.CreateWebResourceResponse(new MemoryStream(body), 200, "OK", Policy);
+            return;
+        }
         Blocked++;
         e.Response = core.Environment.CreateWebResourceResponse(null, 403, "Blocked", "");
     }
@@ -92,11 +107,12 @@ public sealed class SafeView
     void OnCompleted(object? o, CoreWebView2NavigationCompletedEventArgs e) => pending?.TrySetResult(e.IsSuccess);
     void OnNewWindow(object? o, CoreWebView2NewWindowRequestedEventArgs e) => e.Handled = true;
 
-    public async Task Show(string html)
+    public async Task Show(byte[] html)
     {
         pending = new TaskCompletionSource<bool>();
         ours = true;
-        core.NavigateToString(html);
+        body = html;
+        core.Navigate(Page);
         if (!await pending.Task.WaitAsync(TimeSpan.FromSeconds(20))) throw new InvalidOperationException("email did not load");
     }
     public bool Low { set => core.MemoryUsageTargetLevel = value ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal; }

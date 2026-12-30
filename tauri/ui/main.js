@@ -14,7 +14,10 @@ async function draw() {
 list.addEventListener('scroll', draw);
 window.openMail = async n => {
   list.scrollTop = n * 7 * H;
-  const html = await invoke('mail', { n }), f = document.createElement('iframe');
+  const html = await invoke('mail', { n });
+  let f = pane.firstElementChild;
+  if (f) { f.srcdoc = html; return; }
+  f = document.createElement('iframe');
   f.setAttribute('sandbox', '');           // no scripts, no same-origin; inherits this page's no-network policy
   f.srcdoc = html;
   f.onload = () => invoke('loaded');

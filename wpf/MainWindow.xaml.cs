@@ -47,6 +47,7 @@ public partial class MainWindow : Window
         {
             case "open": await Open(a); break;
             case "burst": for (int i = a; i < a + b; i++) await Open(i % 100); break;
+            case "paced": await Bench.Paced(Open, a, b); break;
             case "min": if (view != null) view.Low = true; WindowState = WindowState.Minimized; break;
             case "hidekeep":
                 Hide();

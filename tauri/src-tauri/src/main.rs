@@ -36,6 +36,12 @@ fn run(app: &AppHandle, rx: &mpsc::Receiver<()>, verb: &str, a: usize, b: usize)
     match verb {
         "open" => open(app, rx, a),
         "burst" => (a..a + b).try_for_each(|i| open(app, rx, i % 100)),
+        "paced" => (a..a + b).try_for_each(|i| {
+            let t = std::time::Instant::now();
+            open(app, rx, i % 100)?;
+            thread::sleep(Duration::from_millis(200).saturating_sub(t.elapsed()));
+            Ok(())
+        }),
         "min" => w.ok_or("no window")?.minimize().map_err(err),
         "hidekeep" => w.ok_or("no window")?.hide().map_err(err),
         "tray" => w.ok_or("no window")?.destroy().map_err(err),
