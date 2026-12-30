@@ -1,12 +1,12 @@
 # Runs one test app through every state and records the memory of the app plus all its child processes.
-param([string]$Exe, [string]$Data, [string]$Out, [string]$Name)
+param([string]$Exe, [string]$Data, [string]$Out, [string]$Name, [int]$Settle = 15, [int]$PacedCount = 400, [switch]$NoScreenshots)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $work = Join-Path ([IO.Path]::GetTempPath()) "memtest-$Name"
-if (Test-Path $work) { Remove-Item -Recurse -Force $work }
-Copy-Item -Recurse $Data $work
+if (Test-Path $work) { Remove-Item -Recurse -Force -LiteralPath $work }
+Copy-Item -Recurse -LiteralPath $Data -Destination $work
 
-Add-Type -TypeDefinition @'
+if (-not ('Sampler' -as [type])) { Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading;
 public class Snap { public long PrivateWS, PrivateBytes, SharedCommit; public int Count; public string Detail = ""; }
 public class Sampler {
@@ -19,7 +19,7 @@ public class Sampler {
   [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32", EntryPoint = "K32GetProcessMemoryInfo", SetLastError = true)] static extern bool Mem(IntPtr h, ref MC m, uint cb);
   readonly uint root; Thread t; volatile bool stop; readonly object gate = new object(); List<Snap> window = new List<Snap>();
-  public int Errors; public string LastError = "";
+  public int Errors; public bool NoPrivateWS; public string LastError = "";
   public Sampler(int pid) { root = (uint)pid; }
   public Snap Take() {
     var all = new List<PE>(); var h = CreateToolhelp32Snapshot(2, 0); var e = new PE(); e.size = (uint)Marshal.SizeOf(typeof(PE));
@@ -30,7 +30,9 @@ public class Sampler {
     foreach (var p in all) if (ids.Contains(p.pid)) {
       var o = OpenProcess(0x1000, false, p.pid); if (o == IntPtr.Zero) { Errors++; LastError = "open " + p.exe; continue; }
       var m = new MC(); m.cb = (uint)Marshal.SizeOf(typeof(MC));
-      if (Mem(o, ref m, m.cb)) { s.Count++; s.PrivateWS += (long)m.privWs; s.PrivateBytes += (long)m.priv; s.SharedCommit += (long)m.sharedCommit; s.Detail += p.exe + ":" + p.pid + "=" + ((long)m.privWs / 1048576) + " "; }
+      bool ok = Mem(o, ref m, m.cb);
+      if (!ok) { m.cb = 80; m.privWs = UIntPtr.Zero; m.sharedCommit = 0; ok = Mem(o, ref m, 80); NoPrivateWS = true; } // older Windows 10
+      if (ok) { s.Count++; s.PrivateWS += (long)m.privWs; s.PrivateBytes += (long)m.priv; s.SharedCommit += (long)m.sharedCommit; s.Detail += p.exe + ":" + p.pid + "=" + ((long)m.privWs / 1048576) + " "; }
       else { Errors++; LastError = "mem " + Marshal.GetLastWin32Error(); }
       CloseHandle(o);
     }
@@ -40,9 +42,10 @@ public class Sampler {
   public List<Snap> Drain() { lock (gate) { var w = window; window = new List<Snap>(); return w; } }
   public void Stop() { stop = true; t.Join(); }
 }
-'@
+'@ }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 function Shot($file) {
+  if ($NoScreenshots) { return }
   try {
     $b = [Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
@@ -82,31 +85,37 @@ function Record($state, $settle) {
   Write-Host ($r | Select-Object state, in_use_mb, committed_mb, peak_in_use_mb, processes, step_ms, info, detail | ConvertTo-Json -Compress)
 }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$proc = Start-Process -PassThru $Exe -ArgumentList "`"$work`""
+$psi = New-Object Diagnostics.ProcessStartInfo $Exe, "`"$work`""
+$psi.UseShellExecute = $false
+$proc = [Diagnostics.Process]::Start($psi)
 $sampler = New-Object Sampler $proc.Id
 $sampler.Start()
 try {
   $script:info = WaitAck 0 60; $script:ms = $sw.ElapsedMilliseconds
-  Record 'list only' 15;                                        Shot 'list.png'
-  Send 'open 3';        Record 'email open' 15;                 Shot 'email.png'
-  # Every WebView2 process on this machine must be one we are counting.
+  Record 'list only' $Settle;                                        Shot 'list.png'
+  Send 'open 3';        Record 'email open' $Settle;                 Shot 'email.png'
+  # Every WebView2 process that uses this app's folder must be one we are counting.
   $ours = $sampler.Take().Detail
-  $strays = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object { $ours -notmatch ":$($_.Id)=" })
+  $strays = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like "*memtest-$Name*" -and $ours -notmatch ":$($_.ProcessId)=" })
   Write-Host "webview processes not counted: $($strays.Count)"
-  Send 'burst 0 100';   Record 'after 100 emails' 15
-  Send 'paced 0 400';   Record 'after 400 more, paced' 15
-  Send 'min';           Record 'minimized' 15
-  Send 'show';          Send 'hidekeep';  Record 'hidden, view kept' 15
-  Send 'show';          Send 'tray';      Record 'tray, view shut down' 15
-  Send 'show';          Send 'open 5';    Record 'reopened with email' 15; Shot 'reopened.png'
+  Send 'burst 0 100';   Record 'after 100 emails' $Settle
+  Send "paced 0 $PacedCount";   Record 'after more, paced' $Settle
+  Send 'min';           Record 'minimized' $Settle
+  Send 'show';          Send 'hidekeep';  Record 'hidden, view kept' $Settle
+  Send 'show';          Send 'tray';      Record 'tray, view shut down' $Settle
+  Send 'show';          Send 'open 5';    Record 'reopened with email' $Settle; Shot 'reopened.png'
   foreach ($i in 1..10) { Send 'tray'; Start-Sleep 1; Send 'show'; Send "open $($i + 10)" }
-  Record 'email open after 10 tray trips' 15
-  Send 'tray';          Record 'tray after 10 trips' 15
+  Record 'email open after 10 tray trips' $Settle
+  Send 'tray';          Record 'tray after 10 trips' $Settle
+  if ($Name -eq 'wpf') { Send 'show'; Send 'sabotage'; Send 'open 9'; Record 'email open after a forced failure' $Settle }
   Send 'quit'; Start-Sleep 5
   Write-Host "left running after quit: $($sampler.Take().Count)"
 } finally {
   $sampler.Stop()
   $results | Export-Csv -NoTypeInformation (Join-Path $Out "$Name.csv")
   Write-Host "sampling errors: $($sampler.Errors) $($sampler.LastError)"
+  if (Test-Path -LiteralPath "$work\events.txt") { Get-Content -LiteralPath "$work\events.txt" | ForEach-Object { Write-Host "EVENT $_" } }
+  if ($sampler.NoPrivateWS) { Write-Host 'this Windows does not report in-use memory; use committed_mb' }
   if (-not $proc.HasExited) { $proc.Kill() }
+  foreach ($i in 1..10) { try { if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }; break } catch { Start-Sleep 1 } }
 }

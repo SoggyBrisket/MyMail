@@ -14,18 +14,58 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         List.ItemsSource = Bench.LoadList();
-        Loaded += async (_, _) => await Bench.Loop(Run, () => Application.Current.Shutdown());
+        Loaded += async (_, _) => await Bench.Loop(Run, () => { quitting = true; Application.Current.Shutdown(); });
+        Closing += (_, e) => { if (!quitting) { e.Cancel = true; Bench.Note("someone tried to close the window"); } };
     }
 
+    bool quitting;
+    bool sabotage;
+    int retries;
+
+    // A real app needs this too: the browser part is a separate program and can stop at any time.
     async Task Open(int n)
     {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { await TryOpen(n); return; }
+            catch (Exception ex)
+            {
+                Bench.Note($"open {n} attempt {attempt} failed in step '{step}' after {clock.ElapsedMilliseconds} ms: {Bench.Describe(ex)}");
+                if (attempt == 4) throw;
+                retries++;
+                try { Release(); } catch (Exception ex2) { Bench.Note("cleanup: " + Bench.Describe(ex2)); view = null; web = null; Pane.Child = null; }
+                await Task.Delay(500 * attempt);
+            }
+        }
+    }
+
+    string step = "";
+    readonly System.Diagnostics.Stopwatch clock = new();
+
+    async Task TryOpen(int n)
+    {
+        clock.Restart();
         if (web == null)
         {
+            step = "environment";
+            var env = await SafeView.Env();
+            env.BrowserProcessExited += (_, e) => Bench.Note($"browser process ended: {e.BrowserProcessExitKind}");
             web = new WebView2();
             Pane.Child = web;
-            await web.EnsureCoreWebView2Async(await SafeView.Env());
+            step = "start view";
+            await web.EnsureCoreWebView2Async(env);
+            web.CoreWebView2.ProcessFailed += (_, e) => Bench.Note($"process failed: {e.ProcessFailedKind} {e.Reason} exit {e.ExitCode}");
+            if (sabotage)
+            {
+                sabotage = false;
+                using var p = System.Diagnostics.Process.GetProcessById((int)web.CoreWebView2.BrowserProcessId);
+                p.Kill();
+                p.WaitForExit();
+            }
+            step = "lock down";
             view = new SafeView(web.CoreWebView2);
         }
+        step = "show email";
         List.SelectedIndex = n * 7;
         List.ScrollIntoView(List.SelectedItem);
         await view!.Show(Bench.Mail(n));
@@ -57,9 +97,10 @@ public partial class MainWindow : Window
             case "show":
                 if (web != null) { web.Visibility = Visibility.Visible; view!.Resume(); view.Low = false; }
                 Show(); WindowState = WindowState.Normal; break;
+            case "sabotage": Release(); sabotage = true; break;
             default: return "ERROR unknown";
         }
-        return "ok blocked=" + SafeView.Blocked;
+        return $"ok retries={retries}";
     }
 }
 

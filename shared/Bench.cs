@@ -18,6 +18,12 @@ public static class Bench
         File.ReadLines(Path.Combine(Dir, "list.tsv")).Select(l => l.Split('\t')).Select(p => new Row(p[0], p[1], p[2])).ToList();
     public static byte[] Mail(int n) => File.ReadAllBytes(Path.Combine(Dir, "mail", $"{n:000}.html"));
 
+    /// Things worth knowing about afterwards. No paths or names go in here.
+    public static void Note(string t) => File.AppendAllText(Path.Combine(Dir, "events.txt"), $"{DateTime.Now:HH:mm:ss.fff} {t.ReplaceLineEndings(" ")}\n");
+    public static string Describe(Exception ex) =>
+        $"{ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message} / inner {ex.InnerException?.GetType().Name} 0x{ex.InnerException?.HResult:X8} / at "
+        + string.Join(" < ", (ex.StackTrace ?? "").Split('\n').Take(5).Select(l => l.Trim().Split('(')[0].Replace("at ", "")));
+
     /// Runs forever on the UI thread.
     public static async Task Loop(Func<string, int, int, Task<string>> run, Action quit)
     {
