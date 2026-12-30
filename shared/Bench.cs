@@ -33,7 +33,7 @@ public static class Bench
         {
             await Task.Delay(100);
             string c;
-            try { c = File.ReadAllText(cmdFile).Trim(); } catch (IOException) { continue; }
+            try { c = File.ReadAllText(cmdFile).Trim(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
             var p = c.Split(' ');
             if (p.Length < 2 || p[0] == last) continue;
             last = p[0];
@@ -44,7 +44,12 @@ public static class Bench
             }
             catch (Exception ex) { info = "ERROR " + ex.GetType().Name + " " + ex.Message.ReplaceLineEndings(" "); }
             File.WriteAllText(ackFile + ".tmp", $"{last} {info}");
-            File.Move(ackFile + ".tmp", ackFile, true);
+            // The script may be reading the old answer at this very moment, so try again rather than fail.
+            for (int t = 0; ; t++)
+            {
+                try { File.Move(ackFile + ".tmp", ackFile, true); break; }
+                catch (Exception e) when (t < 100 && (e is IOException || e is UnauthorizedAccessException)) { await Task.Delay(20); }
+            }
             if (p[1] == "quit") { quit(); return; }
         }
     }

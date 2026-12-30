@@ -55,11 +55,17 @@ function Shot($file) {
   } catch { Write-Host "no screenshot: $_" }
 }
 $script:seq = 0
+function ReadShared($file) {
+  try {
+    $s = New-Object IO.FileStream $file, 'Open', 'Read', 'ReadWrite, Delete'
+    try { return (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Dispose() }
+  } catch { return '' }
+}
 function WaitAck($n, $sec) {
   $end = (Get-Date).AddSeconds($sec)
   while ((Get-Date) -lt $end) {
     $gone = $proc.HasExited
-    try { $a = [IO.File]::ReadAllText("$work\ack.txt") } catch { $a = '' }
+    $a = ReadShared "$work\ack.txt"
     if ($a.StartsWith("$n ")) { if ($a -match 'ERROR') { throw $a }; return $a }
     if ($gone) { throw "app exited early with code $($proc.ExitCode)" }
     Start-Sleep -Milliseconds 20
@@ -68,7 +74,7 @@ function WaitAck($n, $sec) {
 }
 function Send($cmd) {
   $script:seq++; $sw = [Diagnostics.Stopwatch]::StartNew()
-  [IO.File]::WriteAllText("$work\cmd.new", "$script:seq $cmd"); Move-Item -Force "$work\cmd.new" "$work\cmd.txt"
+  [IO.File]::WriteAllText("$work\cmd.new", "$script:seq $cmd"); foreach ($t in 1..100) { try { Move-Item -Force "$work\cmd.new" "$work\cmd.txt"; break } catch { if ($t -eq 100) { throw }; Start-Sleep -Milliseconds 20 } }
   $a = WaitAck $script:seq 240
   $script:info = $a.Trim(); $script:ms = $sw.ElapsedMilliseconds
 }
