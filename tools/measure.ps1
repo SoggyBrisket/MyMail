@@ -1,0 +1,109 @@
+# Runs one test app through every state and records the memory of the app plus all its child processes.
+param([string]$Exe, [string]$Data, [string]$Out, [string]$Name)
+$ErrorActionPreference = 'Stop'
+New-Item -ItemType Directory -Force $Out | Out-Null
+$work = Join-Path ([IO.Path]::GetTempPath()) "memtest-$Name"
+if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+Copy-Item -Recurse $Data $work
+
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading;
+public class Snap { public long PrivateWS, PrivateBytes, SharedCommit; public int Count; public string Detail = ""; }
+public class Sampler {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PE { public uint size, usage, pid; public IntPtr heap; public uint module, threads, parent; public int pri; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string exe; }
+  [StructLayout(LayoutKind.Sequential)] struct MC { public uint cb, faults; public UIntPtr peakWs, ws, a, b, c, d, pagefile, peakPagefile, priv, privWs; public ulong sharedCommit; }
+  [DllImport("kernel32", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint f, uint p);
+  [DllImport("kernel32", CharSet = CharSet.Unicode, EntryPoint = "Process32FirstW")] static extern bool First(IntPtr h, ref PE e);
+  [DllImport("kernel32", CharSet = CharSet.Unicode, EntryPoint = "Process32NextW")] static extern bool Next(IntPtr h, ref PE e);
+  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint a, bool i, uint p);
+  [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32", EntryPoint = "K32GetProcessMemoryInfo", SetLastError = true)] static extern bool Mem(IntPtr h, ref MC m, uint cb);
+  readonly uint root; Thread t; volatile bool stop; readonly object gate = new object(); List<Snap> window = new List<Snap>();
+  public int Errors; public string LastError = "";
+  public Sampler(int pid) { root = (uint)pid; }
+  public Snap Take() {
+    var all = new List<PE>(); var h = CreateToolhelp32Snapshot(2, 0); var e = new PE(); e.size = (uint)Marshal.SizeOf(typeof(PE));
+    if (First(h, ref e)) do all.Add(e); while (Next(h, ref e)); CloseHandle(h);
+    var ids = new HashSet<uint> { root }; bool grew = true;
+    while (grew) { grew = false; foreach (var p in all) if (p.pid != 0 && ids.Contains(p.parent) && ids.Add(p.pid)) grew = true; }
+    var s = new Snap();
+    foreach (var p in all) if (ids.Contains(p.pid)) {
+      var o = OpenProcess(0x1000, false, p.pid); if (o == IntPtr.Zero) { Errors++; LastError = "open " + p.exe; continue; }
+      var m = new MC(); m.cb = (uint)Marshal.SizeOf(typeof(MC));
+      if (Mem(o, ref m, m.cb)) { s.Count++; s.PrivateWS += (long)m.privWs; s.PrivateBytes += (long)m.priv; s.SharedCommit += (long)m.sharedCommit; s.Detail += p.exe + ":" + p.pid + "=" + ((long)m.privWs / 1048576) + " "; }
+      else { Errors++; LastError = "mem " + Marshal.GetLastWin32Error(); }
+      CloseHandle(o);
+    }
+    return s;
+  }
+  public void Start() { t = new Thread(() => { while (!stop) { var s = Take(); lock (gate) window.Add(s); Thread.Sleep(100); } }); t.IsBackground = true; t.Start(); }
+  public List<Snap> Drain() { lock (gate) { var w = window; window = new List<Snap>(); return w; } }
+  public void Stop() { stop = true; t.Join(); }
+}
+'@
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function Shot($file) {
+  try {
+    $b = [Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+    $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size); $bmp.Save((Join-Path $Out $file)); $g.Dispose(); $bmp.Dispose()
+  } catch { Write-Host "no screenshot: $_" }
+}
+$script:seq = 0
+function WaitAck($n, $sec) {
+  $end = (Get-Date).AddSeconds($sec)
+  while ((Get-Date) -lt $end) {
+    if ($proc.HasExited) { throw "app exited early with code $($proc.ExitCode)" }
+    try { $a = [IO.File]::ReadAllText("$work\ack.txt") } catch { $a = '' }
+    if ($a.StartsWith("$n ")) { if ($a -match 'ERROR') { throw $a }; return $a }
+    Start-Sleep -Milliseconds 20
+  }
+  throw "no answer to step $n"
+}
+function Send($cmd) {
+  $script:seq++; $sw = [Diagnostics.Stopwatch]::StartNew()
+  [IO.File]::WriteAllText("$work\cmd.new", "$script:seq $cmd"); Move-Item -Force "$work\cmd.new" "$work\cmd.txt"
+  $a = WaitAck $script:seq 240
+  $script:info = $a.Trim(); $script:ms = $sw.ElapsedMilliseconds
+}
+$results = @()
+function Record($state, $settle) {
+  Start-Sleep -Seconds $settle
+  $w = $sampler.Drain()
+  $tail = @($w | Select-Object -Last 30)
+  $mid = @($tail | Sort-Object PrivateWS)[[int]($tail.Count / 2)]
+  $r = [pscustomobject]@{ app = $Name; state = $state; in_use_mb = [math]::Round($mid.PrivateWS / 1MB); committed_mb = [math]::Round($mid.PrivateBytes / 1MB)
+    peak_in_use_mb = [math]::Round(($w | Measure-Object PrivateWS -Maximum).Maximum / 1MB); shared_commit_sum_mb = [math]::Round($mid.SharedCommit / 1MB)
+    processes = $mid.Count; step_ms = $script:ms; info = $script:info; detail = $mid.Detail }
+  $script:results += $r
+  Write-Host ($r | Select-Object state, in_use_mb, committed_mb, peak_in_use_mb, processes, step_ms, info, detail | ConvertTo-Json -Compress)
+}
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$proc = Start-Process -PassThru $Exe -ArgumentList "`"$work`""
+$sampler = New-Object Sampler $proc.Id
+$sampler.Start()
+try {
+  $script:info = WaitAck 0 60; $script:ms = $sw.ElapsedMilliseconds
+  Record 'list only' 15;                                        Shot 'list.png'
+  Send 'open 3';        Record 'email open' 15;                 Shot 'email.png'
+  # Every WebView2 process on this machine must be one we are counting.
+  $ours = $sampler.Take().Detail
+  $strays = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object { $ours -notmatch ":$($_.Id)=" })
+  Write-Host "webview processes not counted: $($strays.Count)"
+  Send 'burst 0 100';   Record 'after 100 emails' 15
+  Send 'burst 0 400';   Record 'after 500 emails' 15
+  Send 'min';           Record 'minimized' 15
+  Send 'show';          Send 'hidekeep';  Record 'hidden, view kept' 15
+  Send 'show';          Send 'tray';      Record 'tray, view shut down' 15
+  Send 'show';          Send 'open 5';    Record 'reopened with email' 15; Shot 'reopened.png'
+  foreach ($i in 1..10) { Send 'tray'; Start-Sleep 1; Send 'show'; Send "open $($i + 10)" }
+  Record 'email open after 10 tray trips' 15
+  Send 'tray';          Record 'tray after 10 trips' 15
+  Send 'quit'; Start-Sleep 5
+  Write-Host "left running after quit: $($sampler.Take().Count)"
+} finally {
+  $sampler.Stop()
+  $results | Export-Csv -NoTypeInformation (Join-Path $Out "$Name.csv")
+  Write-Host "sampling errors: $($sampler.Errors) $($sampler.LastError)"
+  if (-not $proc.HasExited) { $proc.Kill() }
+}

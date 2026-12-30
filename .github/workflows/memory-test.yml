@@ -1,0 +1,42 @@
+name: Memory test
+on:
+  push:
+    branches: [test]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [wpf, avalonia, tauri]
+        round: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.app != 'tauri'
+        uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - name: Build
+        shell: pwsh
+        run: |
+          if ('${{ matrix.app }}' -eq 'tauri') { cd tauri/src-tauri; cargo build --release --locked; mkdir ../../out; cp target/release/memtest-tauri.exe ../../out/ }
+          else { cd ${{ matrix.app }}; dotnet publish -c Release -o ../out }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Machine
+        shell: pwsh
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          "RAM GB: " + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+          $k = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          if (Test-Path $k) { "WebView2 " + (Get-ItemProperty $k).pv } else { throw 'WebView2 runtime missing' }
+          (Get-CimInstance Win32_VideoController).Name
+      - name: Measure
+        shell: pwsh
+        run: |
+          python tools/make_mail.py data
+          ./tools/measure.ps1 -Exe "$pwd\out\memtest-${{ matrix.app }}.exe" -Data data -Out results -Name ${{ matrix.app }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.app }}-${{ matrix.round }}", path: results }

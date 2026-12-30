@@ -1,0 +1,7 @@
+<Project><PropertyGroup>
+  <TargetFramework>net10.0-windows</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  <OutputType>WinExe</OutputType><Nullable>enable</Nullable><SelfContained>true</SelfContained>
+  <EnableWindowsTargeting>true</EnableWindowsTargeting><PublishReadyToRun>true</PublishReadyToRun>
+  <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection><DebugType>none</DebugType>
+  <SatelliteResourceLanguages>en</SatelliteResourceLanguages><ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+</PropertyGroup><ItemGroup><Compile Include="../shared/*.cs" /></ItemGroup></Project>

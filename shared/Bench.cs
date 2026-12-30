@@ -1,0 +1,113 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.Web.WebView2.Core;
+
+namespace MemTest;
+
+public sealed record Row(string From, string Subject, string Date);
+
+/// Polls cmd.txt ("seq verb arg...") and answers in ack.txt ("seq info").
+public static class Bench
+{
+    public static string Dir = "";
+    public static void Init(string[] args) => Dir = args.Length > 0 ? args[0] : AppContext.BaseDirectory;
+    public static List<Row> LoadList() =>
+        File.ReadLines(Path.Combine(Dir, "list.tsv")).Select(l => l.Split('\t')).Select(p => new Row(p[0], p[1], p[2])).ToList();
+    public static string Mail(int n) => File.ReadAllText(Path.Combine(Dir, "mail", $"{n:000}.html"));
+
+    /// Runs forever on the UI thread.
+    public static async Task Loop(Func<string, int, int, Task<string>> run, Action quit)
+    {
+        string cmdFile = Path.Combine(Dir, "cmd.txt"), ackFile = Path.Combine(Dir, "ack.txt"), last = "";
+        File.WriteAllText(ackFile, "0 ready");
+        while (true)
+        {
+            await Task.Delay(100);
+            string c;
+            try { c = File.ReadAllText(cmdFile).Trim(); } catch (IOException) { continue; }
+            var p = c.Split(' ');
+            if (p.Length < 2 || p[0] == last) continue;
+            last = p[0];
+            string info;
+            try
+            {
+                info = p[1] == "quit" ? "ok" : await run(p[1], p.Length > 2 ? int.Parse(p[2]) : 0, p.Length > 3 ? int.Parse(p[3]) : 0);
+            }
+            catch (Exception ex) { info = "ERROR " + ex.GetType().Name + " " + ex.Message.ReplaceLineEndings(" "); }
+            File.WriteAllText(ackFile + ".tmp", $"{last} {info}");
+            File.Move(ackFile + ".tmp", ackFile, true);
+            if (p[1] == "quit") { quit(); return; }
+        }
+    }
+
+    public static void Collect()
+    {
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+    }
+}
+
+/// The locked-down email view, the same for both .NET apps.
+public sealed class SafeView
+{
+    readonly CoreWebView2 core;
+    TaskCompletionSource<bool>? pending;
+    bool ours;
+    public static int Blocked;
+
+    public static Task<CoreWebView2Environment> Env() =>
+        CoreWebView2Environment.CreateAsync(null, Path.Combine(Bench.Dir, "webview"), new CoreWebView2EnvironmentOptions());
+
+    public SafeView(CoreWebView2 c)
+    {
+        core = c;
+        var s = c.Settings;
+        s.IsScriptEnabled = false;
+        s.AreHostObjectsAllowed = false;
+        s.IsWebMessageEnabled = false;
+        s.AreDevToolsEnabled = false;
+        s.AreDefaultContextMenusEnabled = false;
+        s.IsPasswordAutosaveEnabled = false;
+        s.IsGeneralAutofillEnabled = false;
+        s.IsStatusBarEnabled = false;
+        c.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        c.WebResourceRequested += OnRequest;
+        c.NavigationStarting += OnStarting;
+        c.NavigationCompleted += OnCompleted;
+        c.NewWindowRequested += OnNewWindow;
+    }
+
+    void OnRequest(object? o, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        if (e.Request.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
+        Blocked++;
+        e.Response = core.Environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+    }
+    void OnStarting(object? o, CoreWebView2NavigationStartingEventArgs e) { if (!ours) e.Cancel = true; ours = false; }
+    void OnCompleted(object? o, CoreWebView2NavigationCompletedEventArgs e) => pending?.TrySetResult(e.IsSuccess);
+    void OnNewWindow(object? o, CoreWebView2NewWindowRequestedEventArgs e) => e.Handled = true;
+
+    public async Task Show(string html)
+    {
+        pending = new TaskCompletionSource<bool>();
+        ours = true;
+        core.NavigateToString(html);
+        if (!await pending.Task.WaitAsync(TimeSpan.FromSeconds(20))) throw new InvalidOperationException("email did not load");
+    }
+    public bool Low { set => core.MemoryUsageTargetLevel = value ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal; }
+    public Task<bool> Suspend() => core.TrySuspendAsync();
+    public void Resume() => core.Resume();
+
+    public void Detach()
+    {
+        core.WebResourceRequested -= OnRequest;
+        core.NavigationStarting -= OnStarting;
+        core.NavigationCompleted -= OnCompleted;
+        core.NewWindowRequested -= OnNewWindow;
+    }
+}
